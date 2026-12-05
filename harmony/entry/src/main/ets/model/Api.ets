@@ -9,7 +9,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 export interface Vocabulary { usPhonetic?: string; content?: string; sentence?: string; }
 export interface Word { id?: number; word: string; level?: number; reviewTime?: number; translation?: string; checked?: boolean; vocabulary?: Vocabulary; }
 export interface Book { id: number; name: string; parentCode: string; }
-export interface LibraryGroup { id: number; desc: string; subLibrary: Book[]; }
+export interface LibraryGroup { id: number; desc: string; subLibrary?: Book[] | null; }
 export interface User { userId: number; username: string; name?: string; avatar?: string; vip: number; }
 export interface RecordData { recordComplete?: string; }
 export interface Basic { explains?: string[]; }
