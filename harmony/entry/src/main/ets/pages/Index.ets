@@ -4,6 +4,8 @@ import { Api, AuthBody, MobileBody, BookBody, SaveBody, SoundBody, FeedbackBody,
   User, Word, LibraryGroup, Book, RecordData, due, officialDefinition, phrases, VipBody, encrypt } from '../model/Api';
 import { privacyText } from '../model/Privacy';
 import { applyAppearance, saveDarkAppearance } from '../model/Appearance';
+import { buildStudyQueue, isStudyComplete, recordStudyReview, StudySession, uploadStudySession } from '../model/StudyProgress';
+import { StudyStore } from '../model/StudyStore';
 
 function displayError(message: string, fallback: string): string {
   return message && /[\u4e00-\u9fff]/.test(message) ? message : fallback;
@@ -69,11 +71,15 @@ struct Index {
   private player?: media.AVPlayer;
   private noticeTimer: number = -1;
   private accountDialog?: CustomDialogController;
+  private studyStore?: StudyStore;
+  private studySession?: StudySession;
+  private studyOwner: string = '';
   @StorageLink('darkAppearance') darkAppearance: boolean = false;
   @State appearanceChanging: boolean = false;
   @State ready: boolean = false;
   @State loggedIn: boolean = false;
   @State studyLoaded: boolean = false;
+  @State studySyncPending: boolean = false;
   @State busy: boolean = false;
   @State notice: string = '';
   @State tab: number = 0;
@@ -95,7 +101,6 @@ struct Index {
   @State words: Word[] = [];
   @State selected: number[] = [];
   @State bookTitle: string = '';
-  @State records: Word[] = [];
   @State queue: Word[] = [];
   @State cursor: number = 0;
   @State revealed: boolean = false;
@@ -106,7 +111,9 @@ struct Index {
 
   aboutToAppear(): void {
     this.execute(async () => {
-      await this.api.init(getContext(this) as common.UIAbilityContext);
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.studyStore = new StudyStore(context.filesDir);
+      await this.api.init(context);
       this.server = this.api.baseURL; this.ready = true; this.loggedIn = this.api.token.length > 0;
       if (this.api.token) { await this.loadStudy(); }
     });
@@ -168,50 +175,135 @@ struct Index {
       this.authMode = 0; this.showNotice('操作成功，请登录');
     }
   }
-  async loadStudy(): Promise<void> {
+  async loadStudy(refreshUnstarted: boolean = false): Promise<void> {
+    const store = this.requireStudyStore();
+    const loginKey = await store.loginKey(this.api.baseURL, this.api.token);
+    const cachedUser = await store.readUser(loginKey);
+    if (cachedUser && await this.resumeStudy(cachedUser, refreshUnstarted)) { return; }
+
     this.studyLoaded = false;
-    this.user = await this.api.post<User>('user/info');
-    const data = await this.api.post<RecordData>('userWordRecord/load');
-    const records = JSON.parse(data?.recordComplete || '[]') as Word[];
-    if (this.user.vip === 0 && records.length > 200) { throw new Error('普通会员最多学习200个单词'); }
+    const user = await this.api.post<User>('user/info');
+    if (!user?.userId) { throw new Error('无法识别当前学习账号'); }
+    this.user = user;
+    await store.saveUser(loginKey, user);
+    if (await this.resumeStudy(user, refreshUnstarted)) { return; }
+
+    const records = await this.fetchStudyRecords();
+    if (user.vip === 0 && records.length > 200) { throw new Error('普通会员最多学习200个单词'); }
     const pending = records.filter((item: Word) => due(item, Date.now()));
-    const queue = pending.length > 0 ? await this.api.post<Word[]>('userWordRecord/load/adv', pending) : [];
-    this.records = records; this.queue = queue; this.cursor = 0; this.revealed = false; this.studyLoaded = true;
+    const details = pending.length > 0 ? await this.api.post<Word[] | null>('userWordRecord/load/adv', pending) : [];
+    const session: StudySession = { queue: buildStudyQueue(details ?? [], pending), reviews: [] };
+    this.studyOwner = await store.ownerKey(this.api.baseURL, user.userId);
+    if (session.queue.length > 0) {
+      await store.saveSession(this.studyOwner, session);
+    } else if (refreshUnstarted) {
+      await store.removeSession(this.studyOwner);
+    }
+    this.showStudySession(session);
   }
-  async save(records: Word[]): Promise<void> {
+
+  private requireStudyStore(): StudyStore {
+    if (!this.studyStore) { throw new Error('本地学习进度存储尚未准备好'); }
+    return this.studyStore;
+  }
+
+  private async resumeStudy(user: User, refreshUnstarted: boolean): Promise<boolean> {
+    const store = this.requireStudyStore();
+    const owner = await store.ownerKey(this.api.baseURL, user.userId);
+    const session = await store.readSession(owner);
+    if (!session || (refreshUnstarted && session.reviews.length === 0)) { return false; }
+    this.user = user;
+    this.studyOwner = owner;
+    this.showStudySession(session);
+    await this.syncStudy();
+    return true;
+  }
+
+  private showStudySession(session: StudySession): void {
+    this.studySession = session;
+    this.queue = session.queue;
+    this.cursor = session.reviews.length;
+    this.studySyncPending = isStudyComplete(session);
+    this.studyLoaded = true;
+    this.revealed = false;
+    this.editing = false;
+    this.dictionaries = false;
+  }
+
+  private async fetchStudyRecords(requireComplete: boolean = false): Promise<Word[]> {
+    const data = await this.api.post<RecordData>('userWordRecord/load');
+    if (requireComplete && !data?.recordComplete) { throw new Error('服务器学习记录暂时不可用'); }
+    const records = JSON.parse(data?.recordComplete || '[]') as Word[];
+    if (!Array.isArray(records)) { throw new Error('无法读取服务器学习记录'); }
+    return records;
+  }
+
+  private async saveStudyRecords(records: Word[]): Promise<void> {
     const body = new SaveBody(); body.recordComplete = JSON.stringify(records);
     await this.api.post<Object>('userWordRecord/update', body);
   }
-  async grade(delta: number): Promise<void> {
-    const current = this.queue[this.cursor];
-    const next = JSON.parse(JSON.stringify(this.records)) as Word[];
-    const index = next.findIndex((item: Word) => item.word === current.word);
-    if (index < 0) { throw new Error('记录与单词不匹配，请刷新'); }
-    next[index].level = delta === -99 ? 0 : Math.max(0, Math.min(12, (next[index].level ?? 0) + delta));
-    next[index].reviewTime = Date.now();
-    await this.save(next); this.records = next; this.cursor++; this.revealed = false; this.editing = false; this.dictionaries = false;
+
+  private async syncStudy(): Promise<void> {
+    const session = this.studySession;
+    if (!session) { return; }
+    const uploaded = await uploadStudySession(session, () => this.fetchStudyRecords(true),
+      (records: Word[]) => this.saveStudyRecords(records));
+    if (!uploaded) { return; }
+    await this.requireStudyStore().removeSession(this.studyOwner);
+    this.studySession = undefined;
+    this.studySyncPending = false;
+    this.showNotice('学习记录已同步');
   }
+
+  async grade(delta: number): Promise<void> {
+    if (!this.studySession) { throw new Error('当前批次尚未加载'); }
+    const next = recordStudyReview(this.studySession, delta, Date.now());
+    await this.requireStudyStore().saveSession(this.studyOwner, next);
+    this.showStudySession(next);
+    await this.syncStudy();
+  }
+
   async saveTranslation(): Promise<void> {
-    const next = JSON.parse(JSON.stringify(this.records)) as Word[];
-    const index = next.findIndex((item: Word) => item.word === this.queue[this.cursor].word);
+    const session = this.studySession;
+    if (!session) { throw new Error('当前批次尚未加载'); }
+    const records = await this.fetchStudyRecords();
+    const index = records.findIndex((item: Word) => item.word === session.queue[this.cursor].word);
     if (index < 0) { throw new Error('记录不存在，请刷新'); }
-    next[index].translation = this.translation; await this.save(next); this.records = next;
-    const queue = JSON.parse(JSON.stringify(this.queue)) as Word[]; queue[this.cursor].translation = this.translation; this.queue = queue;
+    records[index].translation = this.translation;
+    await this.saveStudyRecords(records);
+    const queue = JSON.parse(JSON.stringify(session.queue)) as Word[];
+    queue[this.cursor].translation = this.translation;
+    const next: StudySession = { queue: queue, reviews: session.reviews };
+    await this.requireStudyStore().saveSession(this.studyOwner, next);
+    this.studySession = next;
+    this.queue = queue;
     this.showNotice('释义已保存');
   }
   async speak(): Promise<void> {
-    const body = new SoundBody(); body.soundMark = 'AmericanEnglishMp3/' + this.queue[this.cursor].word + '_us.mp3';
-    const url = await this.api.post<string>('userWordRecord/soundMark', body);
-    await this.player?.release();
-    this.player = await media.createAVPlayer();
-    const player = this.player;
-    player.on('stateChange', (state: string) => {
-      if (state === 'initialized') { player.prepare().catch(() => { this.showNotice('发音播放失败，请重试'); }); }
-      if (state === 'prepared') { player.play().catch(() => { this.showNotice('发音播放失败，请重试'); }); }
-    });
-    player.on('error', () => { this.showNotice('发音播放失败，请重试'); });
-    player.url = url;
+    try {
+      const body = new SoundBody();
+      body.soundMark = 'AmericanEnglishMp3/' + this.queue[this.cursor].word + '_us.mp3';
+      const url = await this.api.post<string>('userWordRecord/soundMark', body);
+      if (!url) { return; }
+      await this.player?.release();
+      const player = await media.createAVPlayer();
+      this.player = player;
+      player.on('stateChange', (state: string) => {
+        if (state === 'initialized') { player.prepare().catch(() => {}); }
+        if (state === 'prepared') { player.play().catch(() => {}); }
+      });
+      player.url = url;
+    } catch {
+      // Pronunciation is optional; keep the current word available if it fails.
+    }
   }
+
+  private revealDefinition(): void {
+    if (this.revealed || this.busy) { return; }
+    this.revealed = true;
+    this.execute(() => this.speak());
+  }
+
   async loadLibrary(): Promise<void> {
     this.groups = await this.api.post<LibraryGroup[] | null>('library/pageList') ?? [];
     if (this.groups.length === 0) {
@@ -232,7 +324,9 @@ struct Index {
     this.bookTitle = book.name;
   }
   clear(): void {
-    this.api.token = ''; this.loggedIn = false; this.records = []; this.queue = []; this.words = []; this.groups = [];
+    this.api.token = ''; this.loggedIn = false; this.queue = []; this.words = []; this.groups = [];
+    this.studySession = undefined; this.studyOwner = ''; this.studySyncPending = false;
+    this.studyLoaded = false; this.cursor = 0; this.tab = 0; this.bookTitle = '';
     this.user = { userId: 0, username: '', vip: 0 }; this.player?.release(); this.player = undefined;
   }
 
@@ -323,7 +417,8 @@ struct Index {
           Text('美[' + (this.queue[this.cursor].vocabulary?.usPhonetic ?? '') + ']').fontColor($r('app.color.text_secondary'))
           Image($r('app.media.speaker')).width(36).height(36).padding(6).backgroundColor($r('app.color.speaker_surface'))
             .borderRadius(18).accessibilityText('播放单词发音')
-            .onClick(() => { this.execute(async () => { await this.speak(); }); })
+            .hitTestBehavior(HitTestMode.Block)
+            .onClick(() => { this.execute(() => this.speak()); })
         }
         if (this.revealed) {
           Row() {
@@ -363,11 +458,17 @@ struct Index {
         } else {
           Column() { Text('点击查看释义').fontColor($r('app.color.text_muted')) }
             .width('100%').height(180).justifyContent(FlexAlign.Center)
-            .onClick(() => { this.revealed = true; this.execute(async () => { await this.speak(); }); })
+            .onClick(() => { this.revealDefinition(); })
         }
       } else {
         Image($r('app.media.mission_complete')).width(180).height(180).objectFit(ImageFit.Contain).margin({ top: 80 })
         Text('任务完成').fontSize(24).fontColor($r('app.color.teal'))
+        if (this.studySyncPending) {
+          Text('学习记录已保存在本机，等待上传').fontSize(14).fontColor($r('app.color.text_caption'))
+          Button('重试上传', { type: ButtonType.Normal }).height(36).borderRadius(10).fontSize(13)
+            .fontColor($r('app.color.teal_text')).backgroundColor($r('app.color.teal_tint'))
+            .onClick(() => { this.execute(() => this.syncStudy(), '上传失败，学习记录已保存在本机'); })
+        }
       }
     }.padding(16).width('100%')
   }
@@ -378,15 +479,15 @@ struct Index {
       Button('认识')
         .layoutWeight(1).height(38).borderRadius(8)
         .fontColor($r('app.color.study_green')).backgroundColor($r('app.color.surface'))
-        .onClick(() => { this.execute(async () => { await this.grade(1); }); })
+        .onClick(() => { this.execute(() => this.grade(1), '学习记录处理失败，请重试'); })
       Button('模糊')
         .layoutWeight(1).height(38).borderRadius(8)
         .fontColor($r('app.color.warning_text')).backgroundColor($r('app.color.warning_surface'))
-        .onClick(() => { this.execute(async () => { await this.grade(-1); }); })
+        .onClick(() => { this.execute(() => this.grade(-1), '学习记录处理失败，请重试'); })
       Button('忘记')
         .layoutWeight(1).height(38).borderRadius(8)
         .fontColor($r('app.color.forget_text')).backgroundColor($r('app.color.forget_surface'))
-        .onClick(() => { this.execute(async () => { await this.grade(-99); }); })
+        .onClick(() => { this.execute(() => this.grade(-99), '学习记录处理失败，请重试'); })
     }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 10 }).enabled(!this.busy)
   }
   @Builder
@@ -423,7 +524,7 @@ struct Index {
           const chosen = this.selected.map((index: number) => { const word = this.words[index]; word.checked = true; return word; });
           const result = await this.api.post<number>('library/saveCheckedWord', chosen);
           if (result === -1 || result === -2) { throw new Error(result === -1 ? '已超过会员单词额度' : '已超过最大单词上限'); }
-          this.bookTitle = ''; this.tab = 0; await this.loadStudy();
+          this.bookTitle = ''; this.tab = 0; await this.loadStudy(true);
         }, '添加单词失败，请重试'); })
       } else {
         ForEach(this.groups, (group: LibraryGroup) => {
@@ -488,6 +589,15 @@ struct Index {
           body.id = this.user.userId;
           await this.api.post<Object>('user/removal', body);
           await this.api.saveToken('');
+          if (this.studyStore) {
+            try {
+              const owner = await this.studyStore.ownerKey(this.api.baseURL, body.id);
+              await this.studyStore.removeSession(owner);
+              await this.studyStore.removeIdentity();
+            } catch {
+              console.warn('Could not remove local study progress after account deletion');
+            }
+          }
           this.clear();
         });
       })
@@ -515,9 +625,21 @@ struct Index {
 
   @Builder
   navigationButton(tabIndex: number, label: string, icon: Resource, onTap: () => void) {
-    Button({ type: ButtonType.Capsule }) {
-      Image(icon).width(22).height(22)
-    }.accessibilityText(label).backgroundColor($r('app.color.surface'))
+    Button({ type: ButtonType.Normal }) {
+      Stack({ alignContent: Alignment.Center }) {
+        Image(icon).width(30).height(30)
+        if (tabIndex === 0 && this.studyLoaded) {
+          Text((this.queue.length - this.cursor).toString())
+            .constraintSize({ minWidth: 16 }).height(16).padding({ left: 4, right: 4 })
+            .fontSize(10).fontWeight(FontWeight.Medium).textAlign(TextAlign.Center)
+            .fontColor($r('app.color.teal_text')).backgroundColor($r('app.color.teal_tint')).borderRadius(8)
+            .position({ x: '50%', y: 3 }).translate({ x: 11 })
+            .hitTestBehavior(HitTestMode.None)
+        }
+      }.width('100%').height(38)
+    }.accessibilityText(tabIndex === 0 && this.studyLoaded
+      ? label + '，剩余 ' + (this.queue.length - this.cursor) + ' 个单词' : label)
+      .backgroundColor(Color.Transparent)
       .accessibilitySelected(this.tab === tabIndex).height(38).layoutWeight(1)
       .onClick(onTap)
   }
@@ -548,16 +670,23 @@ struct Index {
         }
       } else {
         if (this.busy) { LoadingProgress().width(32).height(32) }
-        Scroll() {
-          Column() {
-            if (!this.ready || this.busy) {
-              Column() { LoadingProgress().width(32).height(32).color($r('app.color.teal')) }.width('100%').height(400).justifyContent(FlexAlign.Center)
-            } else if (!this.loggedIn) { this.authView() }
-            else if (this.tab === 0) { this.studyView() }
-            else if (this.tab === 1) { this.libraryView() }
-            else { this.accountView() }
-          }.width('100%').enabled(this.ready && !this.busy)
-        }.layoutWeight(1).width('100%').scrollBar(BarState.Off)
+        if (this.ready && !this.busy && this.loggedIn && this.tab === 0 &&
+          this.studyLoaded && !this.revealed && this.cursor < this.queue.length) {
+          Scroll() { this.studyView() }
+            .layoutWeight(1).width('100%').scrollBar(BarState.Off)
+            .onClick(() => { this.revealDefinition(); })
+        } else {
+          Scroll() {
+            Column() {
+              if (!this.ready || this.busy) {
+                Column() { LoadingProgress().width(32).height(32).color($r('app.color.teal')) }.width('100%').height(400).justifyContent(FlexAlign.Center)
+              } else if (!this.loggedIn) { this.authView() }
+              else if (this.tab === 0) { this.studyView() }
+              else if (this.tab === 1) { this.libraryView() }
+              else { this.accountView() }
+            }.width('100%').enabled(this.ready && !this.busy)
+          }.layoutWeight(1).width('100%').scrollBar(BarState.Off)
+        }
         if (this.loggedIn) {
           if (this.tab === 2) {
             Text('官网：www.redfox18.com').fontSize(12).fontColor($r('app.color.text_subtle'))
